@@ -1,11 +1,14 @@
+import os
 import math
 import inspect
-import os
-import numpy as np
 from dataclasses import dataclass
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
+# S5: DDP
+import torch.distributed as dist
+from torch.distributed import init_process_group, destroy_process_group
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 # -----------------------------------------------------------------------------
 
@@ -41,8 +44,7 @@ class CausalSelfAttention(nn.Module):
         # att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
         # att = F.softmax(att, dim=-1)
         # y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
-        # flash attention: same math, but tiled to stay in SRAM -- never writes the (T,T) matrix to HBM
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)  # flash attention
         y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
         # output projection
         y = self.c_proj(y)
@@ -143,21 +145,20 @@ class GPT(nn.Module):
         return logits, loss
 
     def configure_optimizers(self, weight_decay, learning_rate, device):
-        # all params that require grad
+        # S3: weight decay on 2D+ tensors only (matmul weights, embeddings);
+        # biases and LayerNorm params (1D) get no decay
         param_dict = {pn: p for pn, p in self.named_parameters() if p.requires_grad}
-        # weight-decay only the 2D tensors (matmul weights + embeddings);
-        # leave 1D tensors (biases, LayerNorm scales/shifts) undecayed.
-        decay_params   = [p for n, p in param_dict.items() if p.dim() >= 2]
-        nodecay_params = [p for n, p in param_dict.items() if p.dim() <  2]
+        decay_params = [p for n, p in param_dict.items() if p.dim() >= 2]
+        nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2]
         optim_groups = [
-            {'params': decay_params,   'weight_decay': weight_decay},
+            {'params': decay_params, 'weight_decay': weight_decay},
             {'params': nodecay_params, 'weight_decay': 0.0},
         ]
-        num_decay   = sum(p.numel() for p in decay_params)
-        num_nodecay = sum(p.numel() for p in nodecay_params)
-        print(f"num decayed param tensors: {len(decay_params)}, with {num_decay:,} params")
-        print(f"num non-decayed param tensors: {len(nodecay_params)}, with {num_nodecay:,} params")
-        # use fused AdamW if the kernel exists AND we're on cuda (it's a CUDA-only fused kernel)
+        num_decay_params = sum(p.numel() for p in decay_params)
+        num_nodecay_params = sum(p.numel() for p in nodecay_params)
+        print(f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters")
+        print(f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters")
+        # S3: fused AdamW does the whole update in one CUDA kernel (CUDA only)
         fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
         use_fused = fused_available and 'cuda' in device
         print(f"using fused AdamW: {use_fused}")
@@ -214,31 +215,20 @@ class GPT(nn.Module):
         return model
 
 # -----------------------------------------------------------------------------
-# set up DDP (Distributed Data Parallel): one process PER GPU, each running this
-# whole script. `torchrun --nproc_per_node=8` launches the 8 processes and sets
-# the env vars RANK / LOCAL_RANK / WORLD_SIZE per process.
-#   RANK       = global process id across ALL nodes      (0..world_size-1)
-#   LOCAL_RANK = process id WITHIN this node -> which GPU (0..gpus_per_node-1)
-#   WORLD_SIZE = total number of processes
-# Plain `python train_gpt2.py` sets none of these, so ddp=False and we fall
-# through to the vanilla single-device path below -- this is what runs on MPS.
-import os
-import torch.distributed as dist
-from torch.distributed import init_process_group, destroy_process_group
-from torch.nn.parallel import DistributedDataParallel as DDP
-
-ddp = int(os.environ.get('RANK', -1)) != -1   # are we in a torchrun/DDP run?
+# S5: set up DDP (distributed data parallel).
+# torchrun sets the env vars RANK, LOCAL_RANK and WORLD_SIZE for each process it starts
+ddp = int(os.environ.get('RANK', -1)) != -1   # is this a torchrun/DDP run?
 if ddp:
-    assert torch.cuda.is_available(), "DDP here needs CUDA (NCCL backend)"
-    init_process_group(backend='nccl')         # the GPU-to-GPU comm backend
-    ddp_rank = int(os.environ['RANK'])
-    ddp_local_rank = int(os.environ['LOCAL_RANK'])
-    ddp_world_size = int(os.environ['WORLD_SIZE'])
-    device = f'cuda:{ddp_local_rank}'          # local rank picks the physical GPU
+    assert torch.cuda.is_available(), "DDP needs CUDA"
+    init_process_group(backend='nccl')        # open NCCL connections between all processes
+    ddp_rank = int(os.environ['RANK'])              # global id of this process (0..world_size-1)
+    ddp_local_rank = int(os.environ['LOCAL_RANK'])  # id on this machine: picks the physical GPU
+    ddp_world_size = int(os.environ['WORLD_SIZE'])  # total number of processes (GPUs)
+    device = f'cuda:{ddp_local_rank}'
     torch.cuda.set_device(device)
-    master_process = ddp_rank == 0             # only rank 0 logs/checkpoints (avoids 8x prints)
+    master_process = ddp_rank == 0            # only rank 0 prints and saves (avoids 8x output)
 else:
-    # vanilla, non-DDP single-device run (your Mac path)
+    # vanilla, non-DDP run: plain `python train_gpt2.py`
     ddp_rank = 0
     ddp_local_rank = 0
     ddp_world_size = 1
@@ -249,51 +239,29 @@ else:
         device = "cuda"
     elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         device = "mps"
-    print(f"using device: {device}")
-
-# autocast needs the device *type* ("cuda", not "cuda:0"); strip the index
+print(f"using device: {device}")
+# autocast and synchronize need the device *type* ("cuda", not "cuda:3")
 device_type = "cuda" if device.startswith("cuda") else device
 
+# same seed on every rank -> every GPU builds identical initial weights
+torch.manual_seed(1337)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed(1337)
+
 # model = GPT.from_pretrained('gpt2')
-model = GPT(GPTConfig(vocab_size=50304))   # pad 50257 -> 50304 (next multiple of 64): nicer for kernels
+model = GPT(GPTConfig(vocab_size=50304))
+model.eval()
 model.to(device)
-# JIT-compile the model: fuses ops into fewer kernels -> fewer launches + less
-# memory round-tripping (helps on MPS too, since we're bandwidth-bound).
-# First step is slow (compilation); speedup shows on later steps.
-# NOTE: compile interferes with the HellaSwag eval + generation paths, so it's
-# off by default here. Flip to True for a pure training-speed run (no eval/sampling).
-use_compile = False
-if use_compile:
-    model = torch.compile(model)
+sample_model = model   # S7: uncompiled handle (same weights) for sampling; compile + growing-length generation don't mix
+model = torch.compile(model)
 if ddp:
-    # wrap so backward() all-reduces (averages) gradients across all GPUs
+    # S5: DDP hooks into backward(): it all-reduces (averages) grads across GPUs
     model = DDP(model, device_ids=[ddp_local_rank])
-raw_model = model.module if ddp else model   # the unwrapped GPT (for .configure_optimizers etc.)
+raw_model = model.module if ddp else model   # always the "raw" model (for configure_optimizers)
 
 # -----------------------------------------------------------------------------
 import tiktoken
-from hellaswag import render_example, iterate_examples
 enc = tiktoken.get_encoding('gpt2')
-
-def get_most_likely_row(tokens, mask, logits):
-    # HellaSwag: given 4 completions stacked as rows, pick the one with the lowest
-    # average cross-entropy on the completion region (where mask==1).
-    # evaluate the autoregressive loss at all positions
-    shift_logits = (logits[..., :-1, :]).contiguous()
-    shift_tokens = (tokens[..., 1:]).contiguous()
-    flat_shift_logits = shift_logits.view(-1, shift_logits.size(-1))
-    flat_shift_tokens = shift_tokens.view(-1)
-    shift_losses = F.cross_entropy(flat_shift_logits, flat_shift_tokens, reduction='none')
-    shift_losses = shift_losses.view(tokens.size(0), -1)
-    # now get the average loss just for the completion region (mask == 1, in each row)
-    shift_mask = (mask[..., 1:]).contiguous()  # we must shift mask, so start at the last prompt token
-    masked_shift_losses = shift_losses * shift_mask
-    # sum and divide by the number of 1s in the mask
-    sum_loss = masked_shift_losses.sum(dim=1)
-    avg_loss = sum_loss / shift_mask.sum(dim=1)
-    # now we have a loss for each of the 4 completions; the one with the lowest loss is the pick
-    pred_norm = avg_loss.argmin().item()
-    return pred_norm
 
 def encode_prompt(text, num_return_sequences, device):
     # turn the prompt string into a (B, T) batch of token ids
@@ -342,7 +310,7 @@ max_length = 30
 
 def seed_all():
     torch.manual_seed(42)
-    if device == "cuda":
+    if device_type == "cuda":
         torch.cuda.manual_seed(42)
 
 # # ===== A: our GPT class + our generator =====
@@ -394,9 +362,15 @@ def seed_all():
 # print(tokens[:24])
 
 # -----------------------------------------------------------------------------
+import numpy as np
+
+# S6: FineWeb-Edu shards written by fineweb.py (shard 0 = val, 1..99 = train)
+data_root = "/home/ubuntu/xiaohuan-gpt2/edu_fineweb10B"   # on the persistent NFS disk
+
 def load_tokens(filename):
     # read one pre-tokenized shard (uint16 .npy written by fineweb.py) back as a long tensor
     npt = np.load(filename)
+    npt = npt.astype(np.int32)   # uint16 -> int32 first (torch has no uint16 -> long path)
     ptt = torch.tensor(npt, dtype=torch.long)
     return ptt
 
@@ -404,12 +378,11 @@ class DataLoaderLite:
     def __init__(self, B, T, process_rank, num_processes, split):
         self.B = B
         self.T = T
-        self.process_rank = process_rank      # which process am I (0..world_size-1)
+        self.process_rank = process_rank      # which process am I (0..num_processes-1)
         self.num_processes = num_processes    # total processes (GPUs)
         assert split in {'train', 'val'}
 
-        # get the shard filenames for this split (shard 0 = val, 1..99 = train)
-        data_root = "/home/ubuntu/xiaohuan-gpt2/edu_fineweb10B"
+        # S6: get the shard filenames for this split
         shards = os.listdir(data_root)
         shards = [s for s in shards if split in s]   # keep only this split's shards
         shards = sorted(shards)
@@ -418,11 +391,10 @@ class DataLoaderLite:
         assert len(shards) > 0, f"no shards found for split {split}"
         if master_process:
             print(f"found {len(shards)} shards for split {split}")
-
         self.reset()
 
     def reset(self):
-        # go back to shard 0, start of this process's slice (used before each val eval)
+        # S6: start at shard 0; S5: each rank starts at its own chunk
         self.current_shard = 0
         self.tokens = load_tokens(self.shards[self.current_shard])
         self.current_position = self.B * self.T * self.process_rank
@@ -432,9 +404,9 @@ class DataLoaderLite:
         buf = self.tokens[self.current_position : self.current_position + B * T + 1]
         x = buf[:-1].view(B, T)   # inputs
         y = buf[1:].view(B, T)    # targets (x shifted by one)
-        # stride by ALL processes' batches so each process marches over its own tokens
+        # S5: stride over ALL ranks' chunks, so the GPUs interleave and never overlap
         self.current_position += B * T * self.num_processes
-        # if the next batch would overrun THIS shard, roll to the next shard (wrap around)
+        # S6: if the next batch would overrun THIS shard, move to the next shard (wraps at the end)
         if self.current_position + (B * T * self.num_processes + 1) > len(self.tokens):
             self.current_shard = (self.current_shard + 1) % len(self.shards)
             self.tokens = load_tokens(self.shards[self.current_shard])
@@ -442,42 +414,30 @@ class DataLoaderLite:
         return x, y
 
 # -----------------------------------------------------------------------------
-# gradient accumulation: simulate a big batch that won't fit in memory by summing
-# grads over several small (micro) batches before stepping the optimizer.
-total_batch_size = 524288   # 2**19, ~0.5M tokens (GPT-3 small). LOWER THIS on MPS (e.g. 65536)
-B = 64                      # micro batch size (what fits on ONE A100; lower if your GPU OOMs,
-                            # grad_accum_steps auto-recomputes to keep the 0.5M total batch)
+# S4: gradient accumulation -- GPT-3 small's batch of ~0.5M tokens, built from micro-batches
+total_batch_size = 524288   # 2**19, ~0.5M tokens per optimizer step
+B = 16                      # micro batch size
 T = 1024                    # sequence length
-# the full batch is now shared across all GPUs: each does B*T tokens per micro-step,
-# times world_size GPUs, times grad_accum_steps -> total_batch_size.
-assert total_batch_size % (B * T * ddp_world_size) == 0, "total_batch_size must be divisible by B*T*ddp_world_size"
-grad_accum_steps = total_batch_size // (B * T * ddp_world_size)   # micro-steps per optimizer step
+# S5: the 0.5M batch is shared by all GPUs: each does B*T tokens per micro-step,
+# times world_size GPUs, times grad_accum_steps -> total_batch_size
+assert total_batch_size % (B * T * ddp_world_size) == 0, "make sure total_batch_size is divisible by B * T * ddp_world_size"
+grad_accum_steps = total_batch_size // (B * T * ddp_world_size)   # 1 GPU: 32, 8 GPUs: 4
 if master_process:
     print(f"total desired batch size: {total_batch_size}")
-    print(f"=> gradient accumulation steps: {grad_accum_steps}")
+    print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
 
 train_loader = DataLoaderLite(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split='train')
-val_loader   = DataLoaderLite(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split='val')
+val_loader = DataLoaderLite(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split='val')   # S7: shard 0, never trained on
 
-torch.set_float32_matmul_precision('high')   # use TF32 for fp32 matmuls (CUDA tensor cores; no-op on MPS)
+torch.set_float32_matmul_precision('high')   # baseline: full fp32. Step 1: change to 'high' for TF32
 
-# create a log dir for the loss/accuracy log file and checkpoints
-log_dir = "log"
-os.makedirs(log_dir, exist_ok=True)
-log_file = os.path.join(log_dir, "log.txt")
-with open(log_file, "w") as f:   # open for writing to clear (truncate) it
-    pass
-
-# learning rate schedule: linear warmup, then cosine decay to 10% of max.
-# step counts are derived from total_batch_size (~0.5M tokens/step), so they're
-# independent of how many GPUs you use.
+# S2: learning rate schedule -- linear warmup, then cosine decay to 10% of max
 max_lr = 6e-4
 min_lr = max_lr * 0.1
-warmup_steps = 715      # GPT-3 warms up over 375M tokens: 375e6 / 2**19 ~= 715 steps
-max_steps = 19073       # one epoch over FineWeb-10B: 10e9 / 2**19 ~= 19073 steps
-
+warmup_steps = 10
+max_steps = 50
 def get_lr(it):
-    # 1) linear warmup for the first warmup_steps
+    # 1) linear warmup for warmup_steps steps
     if it < warmup_steps:
         return max_lr * (it + 1) / warmup_steps
     # 2) after max_steps, hold at min_lr
@@ -486,23 +446,45 @@ def get_lr(it):
     # 3) in between, cosine decay from max_lr down to min_lr
     decay_ratio = (it - warmup_steps) / (max_steps - warmup_steps)
     assert 0 <= decay_ratio <= 1
-    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))  # 1 -> 0
+    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))  # starts at 1, goes to 0
     return min_lr + coeff * (max_lr - min_lr)
 
-# optimize!
-# configure_optimizers lives on the raw GPT, not the DDP wrapper -> use raw_model
-optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device=device)
-for step in range(max_steps):
-    t0 = time.time()
-    last_step = (step == max_steps - 1)
+# plot the LR schedule to a file (the box has no screen; open lr_schedule.png in Cursor)
+import matplotlib
+matplotlib.use("Agg")   # draw to a file, not a window
+import matplotlib.pyplot as plt
+if master_process:   # S5: one file, written once
+    plt.figure(figsize=(6, 3))
+    plt.plot([get_lr(it) for it in range(max_steps)])
+    plt.axvline(warmup_steps, color="gray", linestyle="--", linewidth=0.8)
+    plt.xlabel("step"); plt.ylabel("lr"); plt.title("warmup + cosine decay")
+    plt.tight_layout(); plt.savefig("lr_schedule.png"); plt.close()
 
-    # --- every 250 steps: estimate validation loss (overfitting check) ---
-    if step % 250 == 0 or last_step:
+# optimize!
+# S1: GPT-3 AdamW settings: betas (0.9, 0.95), eps 1e-8
+# optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.95), eps=1e-8)
+# S3: weight decay 0.1 + fused AdamW (betas/eps from S1 now live in configure_optimizers)
+optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device=device)
+
+# S7: log file for train / val loss (plot it after the run)
+log_dir = "log"
+os.makedirs(log_dir, exist_ok=True)
+log_file = os.path.join(log_dir, "log.txt")
+if master_process:
+    open(log_file, "w").close()   # start each run with an empty log
+eval_interval = 250   # S7: how often to run val loss + sampling (plus the last step)
+
+for i in range(max_steps):
+    t0 = time.time()
+    last_step = (i == max_steps - 1)
+
+    # S7: validation loss -- held-out shard 0, no gradients, no weight updates
+    if i % eval_interval == 0 or last_step:
         model.eval()
-        val_loader.reset()                 # always start val from the beginning
+        val_loader.reset()   # read the same val data every time, so the numbers are comparable
         with torch.no_grad():
             val_loss_accum = 0.0
-            val_loss_steps = 20            # average over 20 micro-batches
+            val_loss_steps = 20
             for _ in range(val_loss_steps):
                 x, y = val_loader.next_batch()
                 x, y = x.to(device), y.to(device)
@@ -511,85 +493,40 @@ for step in range(max_steps):
                 loss = loss / val_loss_steps
                 val_loss_accum += loss.detach()
         if ddp:
-            dist.all_reduce(val_loss_accum, op=dist.ReduceOp.AVG)
+            dist.all_reduce(val_loss_accum, op=dist.ReduceOp.AVG)   # average across GPUs
         if master_process:
             print(f"validation loss: {val_loss_accum.item():.4f}")
             with open(log_file, "a") as f:
-                f.write(f"{step} val {val_loss_accum.item():.4f}\n")
-            # every 5000 steps (and at the end), checkpoint the raw model
-            if step > 0 and (step % 5000 == 0 or last_step):
-                checkpoint_path = os.path.join(log_dir, f"model_{step:05d}.pt")
-                checkpoint = {
-                    'model': raw_model.state_dict(),
-                    'config': raw_model.config,
-                    'step': step,
-                    'val_loss': val_loss_accum.item(),
-                }
-                torch.save(checkpoint, checkpoint_path)
+                f.write(f"{i} val {val_loss_accum.item():.4f}\n")
 
-    # --- every 250 steps: HellaSwag accuracy (a real benchmark) ---
-    if (step % 250 == 0 or last_step) and (not use_compile):
-        num_correct_norm = 0
-        num_total = 0
-        for i, example in enumerate(iterate_examples("val")):
-            # shard the examples across processes: each does i % world_size == rank
-            if i % ddp_world_size != ddp_rank:
-                continue
-            _, tokens, mask, label = render_example(example)
-            tokens = tokens.to(device)
-            mask = mask.to(device)
-            with torch.no_grad():
-                with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
-                    logits, loss = model(tokens)
-                pred_norm = get_most_likely_row(tokens, mask, logits)
-            num_total += 1
-            num_correct_norm += int(pred_norm == label)
-        # sum the per-process tallies back together
-        if ddp:
-            num_total = torch.tensor(num_total, dtype=torch.long, device=device)
-            num_correct_norm = torch.tensor(num_correct_norm, dtype=torch.long, device=device)
-            dist.all_reduce(num_total, op=dist.ReduceOp.SUM)
-            dist.all_reduce(num_correct_norm, op=dist.ReduceOp.SUM)
-            num_total = num_total.item()
-            num_correct_norm = num_correct_norm.item()
-        acc_norm = num_correct_norm / num_total
-        if master_process:
-            print(f"HellaSwag accuracy: {num_correct_norm}/{num_total}={acc_norm:.4f}")
-            with open(log_file, "a") as f:
-                f.write(f"{step} hella {acc_norm:.4f}\n")
-
-    # --- every 250 steps (skip step 0 = noise): generate sample text ---
-    if ((step > 0 and step % 250 == 0) or last_step) and (not use_compile):
-        model.eval()
+    # S7: sample some text to read progress (skip step 0: an untrained model writes noise)
+    if (i > 0 and i % eval_interval == 0) or last_step:
+        sample_model.eval()
         num_return_sequences = 4
         max_length = 32
         tokens = enc.encode("Hello, I'm a language model,")
         tokens = torch.tensor(tokens, dtype=torch.long)
-        tokens = tokens.unsqueeze(0).repeat(num_return_sequences, 1)
-        xgen = tokens.to(device)
-        # give each rank its own RNG so the 8 processes print DIFFERENT samples
+        xgen = tokens.unsqueeze(0).repeat(num_return_sequences, 1).to(device)
         sample_rng = torch.Generator(device=device)
-        sample_rng.manual_seed(42 + ddp_rank)
+        sample_rng.manual_seed(42 + ddp_rank)   # each GPU writes different samples
         while xgen.size(1) < max_length:
             with torch.no_grad():
                 with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
-                    logits, loss = model(xgen)       # (B, T, vocab_size)
-                logits = logits[:, -1, :]            # last position -> (B, vocab_size)
+                    logits, _ = sample_model(xgen)
+                logits = logits[:, -1, :]                                   # last position only
                 probs = F.softmax(logits, dim=-1)
-                topk_probs, topk_indices = torch.topk(probs, 50, dim=-1)   # top-50
-                ix = torch.multinomial(topk_probs, 1, generator=sample_rng)
+                topk_probs, topk_indices = torch.topk(probs, 50, dim=-1)    # keep the 50 likeliest tokens
+                ix = torch.multinomial(topk_probs, 1, generator=sample_rng) # pick one at random
                 xcol = torch.gather(topk_indices, -1, ix)
                 xgen = torch.cat((xgen, xcol), dim=1)
-        for i in range(num_return_sequences):
-            decoded = enc.decode(xgen[i, :max_length].tolist())
-            print(f"rank {ddp_rank} sample {i}: {decoded}")
+        for j in range(num_return_sequences):
+            print(f"rank {ddp_rank} sample {j}: {enc.decode(xgen[j, :max_length].tolist())}")
 
-    # --- the actual training step ---
+    # training step
     model.train()
     optimizer.zero_grad()
-    loss_accum = 0.0
-    # accumulate grads over grad_accum_steps micro-batches before one optimizer step
-    for micro_step in range(grad_accum_steps):
+    loss_accum = 0.0   # S4: only for printing the full-batch loss
+    for micro_step in range(grad_accum_steps):   # S4: accumulate grads over micro-batches
         x, y = train_loader.next_batch()
         # convert to mps per batch, initialized as tensor on cpu
         x, y = x.to(device), y.to(device)
@@ -600,42 +537,41 @@ for step in range(max_steps):
         # Only wrap the forward; backward matches dtypes automatically.
         with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
             logits, loss = model(x, y)
-        # TWO LEVELS OF AVERAGING:
-        # (1) within one GPU: each micro-step contributes 1/grad_accum_steps, so the
+        # S4: within one GPU, each micro-step contributes 1/grad_accum_steps, so the
         #     summed grads become the MEAN over the full batch (not a sum-of-means).
+        #     backward() ADDS grads across micro-steps; this division makes it a mean.
         loss = loss / grad_accum_steps
         loss_accum += loss.detach()   # just for logging the full-batch loss
-        # (2) across GPUs: backward() is where DDP averages grads -- but only on the LAST
+        # S5: across GPUs, backward() is where DDP averages grads -- but only on the LAST
         #     micro-step. Earlier micro-steps just add to the local grads (no sync).
         if ddp:
             model.require_backward_grad_sync = (micro_step == grad_accum_steps - 1)
         loss.backward()
     if ddp:
-        # loss_accum is per-process; average it across GPUs so the logged loss is the true one
+        # S5: loss_accum is per-process; average it across GPUs so the logged loss is the true one
         dist.all_reduce(loss_accum, op=dist.ReduceOp.AVG)
-    # clip the global L2 norm of all gradients to 1.0 (caps freak oversized steps;
+    # S1: clip the global L2 norm of all gradients to 1.0 (caps freak oversized steps;
     # scales all grads uniformly so direction is preserved). returns the pre-clip norm.
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-    # determine and set this step's learning rate (warmup + cosine decay)
-    lr = get_lr(step)
+    # S2: set this step's learning rate
+    lr = get_lr(i)
     for param_group in optimizer.param_groups:
         param_group['lr'] = lr
     optimizer.step()
     # wait for the GPU to finish the queued kernels before stopping the clock,
     # otherwise we'd only time the async CPU-side enqueue, not the real compute
-    if device == "cuda":
+    if device_type == "cuda":
         torch.cuda.synchronize()
-    elif device == "mps":
+    elif device_type == "mps":
         torch.mps.synchronize()
     t1 = time.time()
     dt = (t1 - t0) * 1000   # time difference in milliseconds
-    # tokens this step = full batch across ALL GPUs = micro-batch * seq-len * accum * world_size
-    tokens_processed = train_loader.B * train_loader.T * grad_accum_steps * ddp_world_size
-    tokens_per_sec = tokens_processed / (t1 - t0)
+    tokens_per_sec = (train_loader.B * train_loader.T * grad_accum_steps * ddp_world_size) / (t1 - t0)   # S5: all GPUs
     if master_process:
-        print(f"step {step:5d}, loss: {loss_accum.item():.6f}, lr: {lr:.4e}, norm: {norm:.4f}, dt: {dt:.2f}ms, tok/sec: {tokens_per_sec:.2f}")
-        with open(log_file, "a") as f:
-            f.write(f"{step} train {loss_accum.item():.6f}\n")
+        print(f"step {i:4d} | loss: {loss_accum.item():.6f} | lr {lr:.4e} | norm: {norm:.4f} | dt: {dt:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
+        with open(log_file, "a") as f:   # S7
+            f.write(f"{i} train {loss_accum.item():.6f}\n")
 
 if ddp:
-    destroy_process_group()   # clean shutdown of the comm backend
+    destroy_process_group()   # S5: clean up the NCCL connections ("nice to NCCL")
+import sys; sys.exit(0)
