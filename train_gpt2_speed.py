@@ -354,7 +354,16 @@ class DataLoaderLite:
         return x, y
 
 # -----------------------------------------------------------------------------
-train_loader = DataLoaderLite(B=16, T=1024)   # full context; drop B if MPS runs out of memory
+# S4: gradient accumulation -- GPT-3 small's batch of ~0.5M tokens, built from micro-batches
+total_batch_size = 524288   # 2**19, ~0.5M tokens per optimizer step
+B = 16                      # micro batch size
+T = 1024                    # sequence length
+assert total_batch_size % (B * T) == 0, "make sure total_batch_size is divisible by B * T"
+grad_accum_steps = total_batch_size // (B * T)   # 524288 / 16384 = 32 micro-steps
+print(f"total desired batch size: {total_batch_size}")
+print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
+
+train_loader = DataLoaderLite(B=B, T=T)
 
 torch.set_float32_matmul_precision('high')   # baseline: full fp32. Step 1: change to 'high' for TF32
 
@@ -393,20 +402,27 @@ plt.tight_layout(); plt.savefig("lr_schedule.png"); plt.close()
 optimizer = model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device=device)
 for i in range(max_steps):
     t0 = time.time()
-    x, y = train_loader.next_batch()
-    # convert to mps per batch, initialized as tensor on cpu
-    x, y = x.to(device), y.to(device)
     optimizer.zero_grad()
-    # mixed precision. SW side: autocast casts per-op via a hardcoded allowlist --
-    #   matmuls -> bf16, sensitive ops (LayerNorm/softmax/loss) kept fp32.
-    # HW side: the (op, dtype) pair picks the kernel -> a bf16 matmul targets tensor
-    #   cores (CUDA). On MPS there are no tensor cores, so this is ~a no-op.
-    # Only wrap the forward; backward matches dtypes automatically.
-    with torch.autocast(device_type=device, dtype=torch.bfloat16):   # bf16: a later step
-        logits, loss = model(x, y)
-    # import code; code.interact(local=locals())   # debug REPL (blocks loop; re-enable to inspect)
-    loss.backward()
-    # S1: clip the global gradient norm to 1.0 (guards against a bad batch's huge update)
+    loss_accum = 0.0   # S4: only for printing the full-batch loss
+    for micro_step in range(grad_accum_steps):   # S4: accumulate grads over micro-batches
+        x, y = train_loader.next_batch()
+        # convert to mps per batch, initialized as tensor on cpu
+        x, y = x.to(device), y.to(device)
+        # mixed precision. SW side: autocast casts per-op via a hardcoded allowlist --
+        #   matmuls -> bf16, sensitive ops (LayerNorm/softmax/loss) kept fp32.
+        # HW side: the (op, dtype) pair picks the kernel -> a bf16 matmul targets tensor
+        #   cores (CUDA). On MPS there are no tensor cores, so this is ~a no-op.
+        # Only wrap the forward; backward matches dtypes automatically.
+        with torch.autocast(device_type=device, dtype=torch.bfloat16):
+            logits, loss = model(x, y)
+        # S4: within one GPU, each micro-step contributes 1/grad_accum_steps, so the
+        #     summed grads become the MEAN over the full batch (not a sum-of-means).
+        #     backward() ADDS grads across micro-steps; this division makes it a mean.
+        loss = loss / grad_accum_steps
+        loss_accum += loss.detach()   # just for logging the full-batch loss
+        loss.backward()
+    # S1: clip the global L2 norm of all gradients to 1.0 (caps freak oversized steps;
+    # scales all grads uniformly so direction is preserved). returns the pre-clip norm.
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     # S2: set this step's learning rate
     lr = get_lr(i)
@@ -421,7 +437,7 @@ for i in range(max_steps):
         torch.mps.synchronize()
     t1 = time.time()
     dt = (t1 - t0) * 1000   # time difference in milliseconds
-    tokens_per_sec = (train_loader.B * train_loader.T) / (t1 - t0)
-    print(f"step {i:4d} | loss: {loss.item():.6f} | lr {lr:.4e} | norm: {norm:.4f} | dt: {dt:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
+    tokens_per_sec = (train_loader.B * train_loader.T * grad_accum_steps) / (t1 - t0)   # S4: whole batch
+    print(f"step {i:4d} | loss: {loss_accum.item():.6f} | lr {lr:.4e} | norm: {norm:.4f} | dt: {dt:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
 
 import sys; sys.exit(0)
