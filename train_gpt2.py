@@ -416,7 +416,7 @@ class DataLoaderLite:
 # -----------------------------------------------------------------------------
 # S4: gradient accumulation -- GPT-3 small's batch of ~0.5M tokens, built from micro-batches
 total_batch_size = 524288   # 2**19, ~0.5M tokens per optimizer step
-B = 16                      # micro batch size
+B = 64                      # micro batch size (S9: 16 -> 64; with 8 GPUs that's 1 micro-step per step)
 T = 1024                    # sequence length
 # S5: the 0.5M batch is shared by all GPUs: each does B*T tokens per micro-step,
 # times world_size GPUs, times grad_accum_steps -> total_batch_size
@@ -434,8 +434,8 @@ torch.set_float32_matmul_precision('high')   # baseline: full fp32. Step 1: chan
 # S2: learning rate schedule -- linear warmup, then cosine decay to 10% of max
 max_lr = 6e-4
 min_lr = max_lr * 0.1
-warmup_steps = 10
-max_steps = 50
+warmup_steps = 715     # S9: GPT-3 warms up over 375M tokens; 375e6 / 524288 = 715 steps
+max_steps = 19073      # S9: 10e9 tokens / 524288 per step = 19073 steps = one epoch of FineWeb-Edu 10B
 def get_lr(it):
     # 1) linear warmup for warmup_steps steps
     if it < warmup_steps:
@@ -507,6 +507,19 @@ for i in range(max_steps):
             print(f"validation loss: {val_loss_accum.item():.4f}")
             with open(log_file, "a") as f:
                 f.write(f"{i} val {val_loss_accum.item():.4f}\n")
+            # S9: save a checkpoint every 5000 steps and at the end (on the filesystem, ~0.5 GB each).
+            # Saves the uncompiled model's weights so the keys load into a plain GPT(...).
+            if i > 0 and (i % 5000 == 0 or last_step):
+                checkpoint_path = os.path.join(log_dir, f"model_{i:05d}.pt")
+                checkpoint = {
+                    'model': sample_model.state_dict(),
+                    'config': sample_model.config,
+                    'step': i,
+                    'val_loss': val_loss_accum.item(),
+                }
+                # to resume training exactly you'd also save optimizer.state_dict() and the RNG/data positions
+                torch.save(checkpoint, checkpoint_path)
+                print(f"saved checkpoint {checkpoint_path}")
 
     # S8: HellaSwag accuracy -- 10,042 four-choice questions, each GPU takes every 8th one.
     # Score each ending by its average loss (completion tokens only); lowest loss = the pick.
