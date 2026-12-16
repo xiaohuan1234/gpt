@@ -1,4 +1,5 @@
 import math
+import inspect
 from dataclasses import dataclass
 import torch
 import torch.nn as nn
@@ -137,6 +138,27 @@ class GPT(nn.Module):
             # flatten (B, T, vocab) -> (B*T, vocab) and (B, T) -> (B*T) for cross_entropy
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
         return logits, loss
+
+    def configure_optimizers(self, weight_decay, learning_rate, device):
+        # S3: weight decay on 2D+ tensors only (matmul weights, embeddings);
+        # biases and LayerNorm params (1D) get no decay
+        param_dict = {pn: p for pn, p in self.named_parameters() if p.requires_grad}
+        decay_params = [p for n, p in param_dict.items() if p.dim() >= 2]
+        nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2]
+        optim_groups = [
+            {'params': decay_params, 'weight_decay': weight_decay},
+            {'params': nodecay_params, 'weight_decay': 0.0},
+        ]
+        num_decay_params = sum(p.numel() for p in decay_params)
+        num_nodecay_params = sum(p.numel() for p in nodecay_params)
+        print(f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters")
+        print(f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters")
+        # S3: fused AdamW does the whole update in one CUDA kernel (CUDA only)
+        fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
+        use_fused = fused_available and 'cuda' in device
+        print(f"using fused AdamW: {use_fused}")
+        optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
+        return optimizer
 
     @classmethod
     def from_pretrained(cls, model_type):
@@ -366,7 +388,9 @@ plt.tight_layout(); plt.savefig("lr_schedule.png"); plt.close()
 
 # optimize!
 # S1: GPT-3 AdamW settings: betas (0.9, 0.95), eps 1e-8
-optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.95), eps=1e-8)
+# optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.95), eps=1e-8)
+# S3: weight decay 0.1 + fused AdamW (betas/eps from S1 now live in configure_optimizers)
+optimizer = model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device=device)
 for i in range(max_steps):
     t0 = time.time()
     x, y = train_loader.next_batch()
