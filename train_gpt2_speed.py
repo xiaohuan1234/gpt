@@ -1,9 +1,14 @@
+import os
 import math
 import inspect
 from dataclasses import dataclass
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
+# S5: DDP
+import torch.distributed as dist
+from torch.distributed import init_process_group, destroy_process_group
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 # -----------------------------------------------------------------------------
 
@@ -210,19 +215,48 @@ class GPT(nn.Module):
         return model
 
 # -----------------------------------------------------------------------------
-# attempt to autodetect the device
-device = "cpu"
-if torch.cuda.is_available():
-    device = "cuda"
-elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-    device = "mps"
+# S5: set up DDP (distributed data parallel).
+# torchrun sets the env vars RANK, LOCAL_RANK and WORLD_SIZE for each process it starts
+ddp = int(os.environ.get('RANK', -1)) != -1   # is this a torchrun/DDP run?
+if ddp:
+    assert torch.cuda.is_available(), "DDP needs CUDA"
+    init_process_group(backend='nccl')        # open NCCL connections between all processes
+    ddp_rank = int(os.environ['RANK'])              # global id of this process (0..world_size-1)
+    ddp_local_rank = int(os.environ['LOCAL_RANK'])  # id on this machine: picks the physical GPU
+    ddp_world_size = int(os.environ['WORLD_SIZE'])  # total number of processes (GPUs)
+    device = f'cuda:{ddp_local_rank}'
+    torch.cuda.set_device(device)
+    master_process = ddp_rank == 0            # only rank 0 prints and saves (avoids 8x output)
+else:
+    # vanilla, non-DDP run: plain `python train_gpt2_speed.py`
+    ddp_rank = 0
+    ddp_local_rank = 0
+    ddp_world_size = 1
+    master_process = True
+    # attempt to autodetect the device
+    device = "cpu"
+    if torch.cuda.is_available():
+        device = "cuda"
+    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        device = "mps"
 print(f"using device: {device}")
+# autocast and synchronize need the device *type* ("cuda", not "cuda:3")
+device_type = "cuda" if device.startswith("cuda") else device
+
+# same seed on every rank -> every GPU builds identical initial weights
+torch.manual_seed(1337)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed(1337)
 
 # model = GPT.from_pretrained('gpt2')
 model = GPT(GPTConfig(vocab_size=50304))
 model.eval()
 model.to(device)
 model = torch.compile(model)
+if ddp:
+    # S5: DDP hooks into backward(): it all-reduces (averages) grads across GPUs
+    model = DDP(model, device_ids=[ddp_local_rank])
+raw_model = model.module if ddp else model   # always the "raw" model (for configure_optimizers)
 
 # -----------------------------------------------------------------------------
 import tiktoken
@@ -275,7 +309,7 @@ max_length = 30
 
 def seed_all():
     torch.manual_seed(42)
-    if device == "cuda":
+    if device_type == "cuda":
         torch.cuda.manual_seed(42)
 
 # # ===== A: our GPT class + our generator =====
@@ -327,30 +361,55 @@ def seed_all():
 # print(tokens[:24])
 
 # -----------------------------------------------------------------------------
+import numpy as np
+
+# S6: FineWeb-Edu shards written by fineweb.py (shard 0 = val, 1..99 = train)
+data_root = "/home/ubuntu/xiaohuan-gpt2/edu_fineweb10B"   # on the persistent NFS disk
+
+def load_tokens(filename):
+    # read one pre-tokenized shard (uint16 .npy written by fineweb.py) back as a long tensor
+    npt = np.load(filename)
+    npt = npt.astype(np.int32)   # uint16 -> int32 first (torch has no uint16 -> long path)
+    ptt = torch.tensor(npt, dtype=torch.long)
+    return ptt
+
 class DataLoaderLite:
-    def __init__(self, B, T):
+    def __init__(self, B, T, process_rank, num_processes, split):
         self.B = B
         self.T = T
-        # at init, load all tokens from disk and keep them in memory
-        with open('input.txt', 'r') as f:
-            text = f.read()
-        enc = tiktoken.get_encoding('gpt2')
-        tokens = enc.encode(text)
-        self.tokens = torch.tensor(tokens) # keep on cpu at init
-        print(f"loaded {len(self.tokens)} tokens")
-        print(f"1 epoch = {len(self.tokens) // (B * T)} batches")
-        # state: where we are in the token stream
-        self.current_position = 0
+        self.process_rank = process_rank      # which process am I (0..num_processes-1)
+        self.num_processes = num_processes    # total processes (GPUs)
+        assert split in {'train', 'val'}
+
+        # S6: get the shard filenames for this split
+        shards = os.listdir(data_root)
+        shards = [s for s in shards if split in s]   # keep only this split's shards
+        shards = sorted(shards)
+        shards = [os.path.join(data_root, s) for s in shards]
+        self.shards = shards
+        assert len(shards) > 0, f"no shards found for split {split}"
+        if master_process:
+            print(f"found {len(shards)} shards for split {split}")
+        self.reset()
+
+    def reset(self):
+        # S6: start at shard 0; S5: each rank starts at its own chunk
+        self.current_shard = 0
+        self.tokens = load_tokens(self.shards[self.current_shard])
+        self.current_position = self.B * self.T * self.process_rank
 
     def next_batch(self):
         B, T = self.B, self.T
         buf = self.tokens[self.current_position : self.current_position + B * T + 1]
         x = buf[:-1].view(B, T)   # inputs
         y = buf[1:].view(B, T)    # targets (x shifted by one)
-        # advance; wrap back to the start if the next batch would overrun the data
-        self.current_position += B * T
-        if self.current_position + (B * T + 1) > len(self.tokens):
-            self.current_position = 0
+        # S5: stride over ALL ranks' chunks, so the GPUs interleave and never overlap
+        self.current_position += B * T * self.num_processes
+        # S6: if the next batch would overrun THIS shard, move to the next shard (wraps at the end)
+        if self.current_position + (B * T * self.num_processes + 1) > len(self.tokens):
+            self.current_shard = (self.current_shard + 1) % len(self.shards)
+            self.tokens = load_tokens(self.shards[self.current_shard])
+            self.current_position = self.B * self.T * self.process_rank
         return x, y
 
 # -----------------------------------------------------------------------------
@@ -358,12 +417,15 @@ class DataLoaderLite:
 total_batch_size = 524288   # 2**19, ~0.5M tokens per optimizer step
 B = 16                      # micro batch size
 T = 1024                    # sequence length
-assert total_batch_size % (B * T) == 0, "make sure total_batch_size is divisible by B * T"
-grad_accum_steps = total_batch_size // (B * T)   # 524288 / 16384 = 32 micro-steps
-print(f"total desired batch size: {total_batch_size}")
-print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
+# S5: the 0.5M batch is shared by all GPUs: each does B*T tokens per micro-step,
+# times world_size GPUs, times grad_accum_steps -> total_batch_size
+assert total_batch_size % (B * T * ddp_world_size) == 0, "make sure total_batch_size is divisible by B * T * ddp_world_size"
+grad_accum_steps = total_batch_size // (B * T * ddp_world_size)   # 1 GPU: 32, 8 GPUs: 4
+if master_process:
+    print(f"total desired batch size: {total_batch_size}")
+    print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
 
-train_loader = DataLoaderLite(B=B, T=T)
+train_loader = DataLoaderLite(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split='train')
 
 torch.set_float32_matmul_precision('high')   # baseline: full fp32. Step 1: change to 'high' for TF32
 
@@ -389,17 +451,18 @@ def get_lr(it):
 import matplotlib
 matplotlib.use("Agg")   # draw to a file, not a window
 import matplotlib.pyplot as plt
-plt.figure(figsize=(6, 3))
-plt.plot([get_lr(it) for it in range(max_steps)])
-plt.axvline(warmup_steps, color="gray", linestyle="--", linewidth=0.8)
-plt.xlabel("step"); plt.ylabel("lr"); plt.title("warmup + cosine decay")
-plt.tight_layout(); plt.savefig("lr_schedule.png"); plt.close()
+if master_process:   # S5: one file, written once
+    plt.figure(figsize=(6, 3))
+    plt.plot([get_lr(it) for it in range(max_steps)])
+    plt.axvline(warmup_steps, color="gray", linestyle="--", linewidth=0.8)
+    plt.xlabel("step"); plt.ylabel("lr"); plt.title("warmup + cosine decay")
+    plt.tight_layout(); plt.savefig("lr_schedule.png"); plt.close()
 
 # optimize!
 # S1: GPT-3 AdamW settings: betas (0.9, 0.95), eps 1e-8
 # optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.95), eps=1e-8)
 # S3: weight decay 0.1 + fused AdamW (betas/eps from S1 now live in configure_optimizers)
-optimizer = model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device=device)
+optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device=device)
 for i in range(max_steps):
     t0 = time.time()
     optimizer.zero_grad()
@@ -413,14 +476,21 @@ for i in range(max_steps):
         # HW side: the (op, dtype) pair picks the kernel -> a bf16 matmul targets tensor
         #   cores (CUDA). On MPS there are no tensor cores, so this is ~a no-op.
         # Only wrap the forward; backward matches dtypes automatically.
-        with torch.autocast(device_type=device, dtype=torch.bfloat16):
+        with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
             logits, loss = model(x, y)
         # S4: within one GPU, each micro-step contributes 1/grad_accum_steps, so the
         #     summed grads become the MEAN over the full batch (not a sum-of-means).
         #     backward() ADDS grads across micro-steps; this division makes it a mean.
         loss = loss / grad_accum_steps
         loss_accum += loss.detach()   # just for logging the full-batch loss
+        # S5: across GPUs, backward() is where DDP averages grads -- but only on the LAST
+        #     micro-step. Earlier micro-steps just add to the local grads (no sync).
+        if ddp:
+            model.require_backward_grad_sync = (micro_step == grad_accum_steps - 1)
         loss.backward()
+    if ddp:
+        # S5: loss_accum is per-process; average it across GPUs so the logged loss is the true one
+        dist.all_reduce(loss_accum, op=dist.ReduceOp.AVG)
     # S1: clip the global L2 norm of all gradients to 1.0 (caps freak oversized steps;
     # scales all grads uniformly so direction is preserved). returns the pre-clip norm.
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -431,13 +501,16 @@ for i in range(max_steps):
     optimizer.step()
     # wait for the GPU to finish the queued kernels before stopping the clock,
     # otherwise we'd only time the async CPU-side enqueue, not the real compute
-    if device == "cuda":
+    if device_type == "cuda":
         torch.cuda.synchronize()
-    elif device == "mps":
+    elif device_type == "mps":
         torch.mps.synchronize()
     t1 = time.time()
     dt = (t1 - t0) * 1000   # time difference in milliseconds
-    tokens_per_sec = (train_loader.B * train_loader.T * grad_accum_steps) / (t1 - t0)   # S4: whole batch
-    print(f"step {i:4d} | loss: {loss_accum.item():.6f} | lr {lr:.4e} | norm: {norm:.4f} | dt: {dt:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
+    tokens_per_sec = (train_loader.B * train_loader.T * grad_accum_steps * ddp_world_size) / (t1 - t0)   # S5: all GPUs
+    if master_process:
+        print(f"step {i:4d} | loss: {loss_accum.item():.6f} | lr {lr:.4e} | norm: {norm:.4f} | dt: {dt:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
 
+if ddp:
+    destroy_process_group()   # S5: clean up the NCCL connections ("nice to NCCL")
 import sys; sys.exit(0)
