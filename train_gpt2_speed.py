@@ -336,9 +336,38 @@ train_loader = DataLoaderLite(B=16, T=1024)   # full context; drop B if MPS runs
 
 torch.set_float32_matmul_precision('high')   # baseline: full fp32. Step 1: change to 'high' for TF32
 
+# S2: learning rate schedule -- linear warmup, then cosine decay to 10% of max
+max_lr = 6e-4
+min_lr = max_lr * 0.1
+warmup_steps = 10
+max_steps = 50
+def get_lr(it):
+    # 1) linear warmup for warmup_steps steps
+    if it < warmup_steps:
+        return max_lr * (it + 1) / warmup_steps
+    # 2) after max_steps, hold at min_lr
+    if it > max_steps:
+        return min_lr
+    # 3) in between, cosine decay from max_lr down to min_lr
+    decay_ratio = (it - warmup_steps) / (max_steps - warmup_steps)
+    assert 0 <= decay_ratio <= 1
+    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))  # starts at 1, goes to 0
+    return min_lr + coeff * (max_lr - min_lr)
+
+# plot the LR schedule to a file (the box has no screen; open lr_schedule.png in Cursor)
+import matplotlib
+matplotlib.use("Agg")   # draw to a file, not a window
+import matplotlib.pyplot as plt
+plt.figure(figsize=(6, 3))
+plt.plot([get_lr(it) for it in range(max_steps)])
+plt.axvline(warmup_steps, color="gray", linestyle="--", linewidth=0.8)
+plt.xlabel("step"); plt.ylabel("lr"); plt.title("warmup + cosine decay")
+plt.tight_layout(); plt.savefig("lr_schedule.png"); plt.close()
+
 # optimize!
-optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
-for i in range(50):
+# S1: GPT-3 AdamW settings: betas (0.9, 0.95), eps 1e-8
+optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.95), eps=1e-8)
+for i in range(max_steps):
     t0 = time.time()
     x, y = train_loader.next_batch()
     # convert to mps per batch, initialized as tensor on cpu
@@ -353,6 +382,12 @@ for i in range(50):
         logits, loss = model(x, y)
     # import code; code.interact(local=locals())   # debug REPL (blocks loop; re-enable to inspect)
     loss.backward()
+    # S1: clip the global gradient norm to 1.0 (guards against a bad batch's huge update)
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    # S2: set this step's learning rate
+    lr = get_lr(i)
+    for param_group in optimizer.param_groups:
+        param_group['lr'] = lr
     optimizer.step()
     # wait for the GPU to finish the queued kernels before stopping the clock,
     # otherwise we'd only time the async CPU-side enqueue, not the real compute
@@ -363,6 +398,6 @@ for i in range(50):
     t1 = time.time()
     dt = (t1 - t0) * 1000   # time difference in milliseconds
     tokens_per_sec = (train_loader.B * train_loader.T) / (t1 - t0)
-    print(f"step {i}, loss: {loss.item()}, dt: {dt:.2f}ms, tok/sec: {tokens_per_sec:.2f}")
+    print(f"step {i:4d} | loss: {loss.item():.6f} | lr {lr:.4e} | norm: {norm:.4f} | dt: {dt:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
 
 import sys; sys.exit(0)
