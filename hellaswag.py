@@ -39,6 +39,7 @@ DATA_CACHE_DIR = os.path.join(os.path.dirname(__file__), "hellaswag")
 def download_file(url: str, fname: str, chunk_size=1024):
     """Download a file from a url to a local path, with a progress bar."""
     resp = requests.get(url, stream=True)
+    resp.raise_for_status()   # stop on 404 etc. instead of saving the error page as data
     total = int(resp.headers.get("content-length", 0))
     with open(fname, "wb") as file, tqdm(
         desc=fname, total=total, unit="iB", unit_scale=True, unit_divisor=1024,
@@ -47,6 +48,11 @@ def download_file(url: str, fname: str, chunk_size=1024):
             size = file.write(data)
             bar.update(size)
 
+# NOTE (2026-12): GitHub now blocks rowanz/hellaswag ("Repository access blocked", HTTP 451),
+# so these URLs 404. The val split on our filesystem (hellaswag/hellaswag_val.jsonl) was
+# converted once from the author's Hugging Face copy: Rowan/hellaswag,
+# data/validation-00000-of-00001.parquet (10,042 rows, label cast to int). download()
+# skips files that already exist, so this only matters on a machine without that file.
 hellaswags = {
     "train": "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_train.jsonl",
     "val":   "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_val.jsonl",

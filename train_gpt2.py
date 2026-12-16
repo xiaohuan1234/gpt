@@ -474,6 +474,15 @@ if master_process:
     open(log_file, "w").close()   # start each run with an empty log
 eval_interval = 250   # S7: how often to run val loss + sampling (plus the last step)
 
+# S8: HellaSwag eval helpers (from hellaswag.py). Download the val split once, on rank 0
+# only, while the other GPUs wait -- so 8 processes don't write the same file at once.
+from hellaswag import render_example, iterate_examples, get_most_likely_row
+from hellaswag import download as hellaswag_download
+if master_process:
+    hellaswag_download("val")
+if ddp:
+    dist.barrier()
+
 for i in range(max_steps):
     t0 = time.time()
     last_step = (i == max_steps - 1)
@@ -498,6 +507,36 @@ for i in range(max_steps):
             print(f"validation loss: {val_loss_accum.item():.4f}")
             with open(log_file, "a") as f:
                 f.write(f"{i} val {val_loss_accum.item():.4f}\n")
+
+    # S8: HellaSwag accuracy -- 10,042 four-choice questions, each GPU takes every 8th one.
+    # Score each ending by its average loss (completion tokens only); lowest loss = the pick.
+    if i % eval_interval == 0 or last_step:
+        sample_model.eval()
+        num_correct_norm = 0
+        num_total = 0
+        for ex_i, example in enumerate(iterate_examples("val")):
+            if ex_i % ddp_world_size != ddp_rank:
+                continue
+            _, tokens, mask, label = render_example(example)
+            tokens, mask = tokens.to(device), mask.to(device)
+            with torch.no_grad():
+                with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                    logits, _ = sample_model(tokens)   # uncompiled: every question has a different length
+                pred_norm = get_most_likely_row(tokens, mask, logits)
+            num_total += 1
+            num_correct_norm += int(pred_norm == label)
+        if ddp:   # add up the counts from all GPUs
+            num_total = torch.tensor(num_total, dtype=torch.long, device=device)
+            num_correct_norm = torch.tensor(num_correct_norm, dtype=torch.long, device=device)
+            dist.all_reduce(num_total, op=dist.ReduceOp.SUM)
+            dist.all_reduce(num_correct_norm, op=dist.ReduceOp.SUM)
+            num_total = num_total.item()
+            num_correct_norm = num_correct_norm.item()
+        acc_norm = num_correct_norm / num_total
+        if master_process:
+            print(f"HellaSwag accuracy: {num_correct_norm}/{num_total}={acc_norm:.4f}")
+            with open(log_file, "a") as f:
+                f.write(f"{i} hella {acc_norm:.4f}\n")
 
     # S7: sample some text to read progress (skip step 0: an untrained model writes noise)
     if (i > 0 and i % eval_interval == 0) or last_step:
